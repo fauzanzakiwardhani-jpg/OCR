@@ -18,7 +18,13 @@ except ImportError:
 
 WHITELIST_PROV = {"32"}  # Jawa Barat
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
-ALIASES = {"jabar": "32", "jateng": "33", "jatim": "35", "dki jakarta": "31", "diy": "34"}
+ALIASES = {
+    "jabar": "32", "jawa barat": "32", "west java": "32",
+    "jateng": "33", "jawa tengah": "33", "central java": "33",
+    "jatim": "35", "jawa timur": "35", "east java": "35",
+    "dki jakarta": "31", "jakarta": "31",
+    "diy": "34", "yogyakarta": "34", "jogja": "34",
+}
 
 
 # ---------- Preprocessing ----------
@@ -69,7 +75,6 @@ class OCR:
             # Deteksi otomatis path binary tesseract (Linux/Streamlit Cloud & Windows)
             tesseract_bin = shutil.which("tesseract")
             if not tesseract_bin:
-                # Cek lokasi umum di Linux & Windows
                 for candidate in (
                     "/usr/bin/tesseract",
                     "/usr/local/bin/tesseract",
@@ -102,8 +107,8 @@ class OCR:
             return normalize("\n".join(lines))
         run = lambda im: normalize(self.tess.image_to_string(im, lang=self.lang, config="--psm 6"))
         text = run(binary)
-        # Threshold kadang merusak huruf tipis: coba grayscale bila kode pos tak terbaca
-        return text if zip_candidates(text) else run(gray)
+        # Threshold kadang merusak huruf tipis: coba grayscale bila hasil terlalu pendek atau kode pos tak terbaca
+        return text if (len(text) > 20 or zip_candidates(text)) else run(gray)
 
 
 def normalize(text):
@@ -191,69 +196,78 @@ class Validator:
     def validate(self, raw):
         block, separated = recipient_block(raw)
         zips = zip_candidates(block)
-        provs = find_names(block, self.idx["provinces"], 0.88)
+        provs = find_names(block, self.idx["provinces"], 0.85)
         regs = find_names(block, self.idx["regencies"], 0.86)
-        dists = find_names(block, self.idx["districts"], 0.88)
-        by_zip = {z: self.rows("v.zip=?", [z]) for z in zips}
-        rows = [r for rs in by_zip.values() for r in rs]
 
         def out(status, reason, found):
-            return {"status": status, "kode_pos_terbaca": zips, "wilayah_ditemukan": summarize(found, block),
-                    "raw_ocr_text": raw, "alasan": reason}
+            return {
+                "status": status,
+                "kode_pos_terbaca": zips,
+                "wilayah_ditemukan": found,
+                "raw_ocr_text": raw,
+                "alasan": reason,
+            }
 
-        if not rows:
-            guess = []
-            if dists:
-                marks = ",".join("?" * len(dists))
-                guess = [r for r in self.rows(f"d.id IN ({marks})", dists)
-                         if (not regs or r["rid"] in regs) and (not provs or r["pid"] in provs)]
-            why = "Kode pos tidak ada di database." if zips else "Kode pos 5 digit tidak terbaca."
-            if guess:
-                why += " Wilayah di bawah hanya dugaan dari teks."
-            return out("PERLU_CEK_MANUAL", why, guess)
-
-        pids = {r["pid"] for r in rows}
-        conflicts = []
+        # Jika bagian penerima dan pengirim tercampur, lebih aman cek manual
         if not separated:
-            conflicts.append("Alamat penerima tidak bisa dipisahkan dari pengirim.")
-        if len(pids) > 1:
-            conflicts.append("Kode pos mengarah ke lebih dari satu provinsi.")
-        if provs and not provs & pids:
-            conflicts.append("Provinsi pada teks berbeda dengan provinsi kode pos.")
-        rid_ok = regs & {r["rid"] for r in rows}
-        did_ok = dists & {r["did"] for r in rows}
-        if regs and not rid_ok and not did_ok:
-            conflicts.append("Kabupaten/kota pada teks tidak cocok dengan kode pos.")
-        # Kecamatan hanya dianggap tegas bila ditulis dengan awalan "Kec."
-        named = " ".join(re.findall(r"(?i)\bkec(?:amatan)?\b\.? *([a-z]+(?: +[a-z]+)?)", block))
-        kec = find_names(named, self.idx["districts"], 0.88)
-        if kec and not kec & {r["did"] for r in rows}:
-            conflicts.append("Kecamatan pada teks tidak cocok dengan kode pos.")
-        if conflicts:
-            return out("PERLU_CEK_MANUAL", " ".join(conflicts), rows)
-        note = "" if (provs & pids or rid_ok or did_ok) else " Hanya berdasarkan kode pos."
-        name = rows[0]["provinsi"]
-        if pids <= WHITELIST_PROV:
-            return out("VALID", f"Tujuan {name}, termasuk wilayah layanan.{note}", rows)
-        return out("MISSORT", f"Tujuan {name}, di luar wilayah layanan.{note}", rows)
+            return out(
+                "PERLU_CEK_MANUAL",
+                "Alamat penerima tidak bisa dipisahkan dari pengirim.",
+                None,
+            )
 
+        # 1. Prioritas Utama: Berdasarkan nama provinsi yang terbaca
+        target_pids = set(provs)
+        source_note = "Berdasarkan nama provinsi."
 
-def summarize(rows, text):
-    """Nilai tunggal bila pasti, daftar bila ada beberapa, None bila kosong."""
-    if not rows:
-        return None
-    flat = f" {clean_name(text)} "
-    named = [r for r in rows if f" {clean_name(r['desa'])} " in flat
-             and clean_name(r["desa"]) != clean_name(r["kabkota"])]
-    pick = lambda vals: (lambda u: u[0] if len(u) == 1 else (u or None))(
-        sorted({v for v in vals if v is not None}))
-    village = named if len({r["desa"] for r in named}) == 1 else (rows if len(rows) == 1 else [])
-    exact = village[0] if village else {}
-    return {"desa": exact.get("desa"), "kecamatan": pick(r["kecamatan"] for r in (village or rows)),
-            "kabupaten_kota": pick(f"{r['type']} {r['kabkota']}" for r in rows),
-            "provinsi": pick(r["provinsi"] for r in rows),
-            "timezone": pick(r["timezone"] for r in rows),
-            "latitude": exact.get("latitude"), "longitude": exact.get("longitude")}
+        # 2. Fallback: Jika nama provinsi tidak tertulis, simpulkan dari nama kab/kota
+        if not target_pids and regs:
+            marks = ",".join("?" * len(regs))
+            reg_rows = self.con.execute(
+                f"SELECT DISTINCT prov_id FROM regencies WHERE id IN ({marks})",
+                list(regs),
+            ).fetchall()
+            target_pids = {r[0] for r in reg_rows}
+            source_note = "Provinsi tidak tertulis; disimpulkan dari nama kab/kota."
+
+        # Jika provinsi maupun kab/kota sama sekali tidak terbaca
+        if not target_pids:
+            return out(
+                "PERLU_CEK_MANUAL",
+                "Nama provinsi maupun kabupaten/kota tidak terbaca di teks resi.",
+                None,
+            )
+
+        # Ambil nama provinsi dari database untuk ditampilkan
+        marks = ",".join("?" * len(target_pids))
+        prov_rows = self.con.execute(
+            f"SELECT id, nm FROM provinces WHERE id IN ({marks})",
+            list(target_pids),
+        ).fetchall()
+        prov_names = [r[1] for r in prov_rows]
+
+        found_info = {
+            "desa": None,
+            "kecamatan": None,
+            "kabupaten_kota": None,
+            "provinsi": prov_names[0] if len(prov_names) == 1 else prov_names,
+            "timezone": None,
+            "latitude": None,
+            "longitude": None,
+        }
+
+        # Jika terdeteksi lebih dari 1 provinsi yang bertentangan
+        if len(target_pids) > 1:
+            return out(
+                "PERLU_CEK_MANUAL",
+                f"Terbaca lebih dari satu provinsi ({', '.join(prov_names)}). {source_note}",
+                found_info,
+            )
+
+        name = prov_names[0]
+        if target_pids <= WHITELIST_PROV:
+            return out("VALID", f"Tujuan {name}, termasuk wilayah layanan. {source_note}", found_info)
+        return out("MISSORT", f"Tujuan {name}, di luar wilayah layanan. {source_note}", found_info)
 
 
 # ---------- Laporan ----------
