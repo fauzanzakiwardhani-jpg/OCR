@@ -5,7 +5,7 @@
     python ocr_validator.py --folder foto/ --report laporan.csv --html laporan.html
     python ocr_validator.py --camera 0
 """
-import argparse, csv, difflib, html, json, os, re, sqlite3, sys
+import argparse, csv, difflib, html, json, os, re, shutil, sqlite3, sys
 from datetime import datetime
 from pathlib import Path
 import cv2
@@ -65,6 +65,29 @@ class OCR:
         except Exception as e:  # tidak terpasang, atau model lokal belum ada
             print(f"PaddleOCR tidak tersedia ({type(e).__name__}); memakai Tesseract.", file=sys.stderr)
             import pytesseract
+
+            # Deteksi otomatis path binary tesseract (Linux/Streamlit Cloud & Windows)
+            tesseract_bin = shutil.which("tesseract")
+            if not tesseract_bin:
+                # Cek lokasi umum di Linux & Windows
+                for candidate in (
+                    "/usr/bin/tesseract",
+                    "/usr/local/bin/tesseract",
+                    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                    r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+                ):
+                    if Path(candidate).is_file():
+                        tesseract_bin = candidate
+                        break
+
+            if not tesseract_bin:
+                raise RuntimeError(
+                    "Binary tesseract-ocr tidak ditemukan di sistem. "
+                    "Pastikan file packages.txt ada di root repo (berisi 'tesseract-ocr') "
+                    "lalu lakukan Reboot app di Streamlit Cloud."
+                )
+
+            pytesseract.pytesseract.tesseract_cmd = tesseract_bin
             self.tess = pytesseract
             langs = pytesseract.get_languages(config="")
             self.lang = "+".join(x for x in ("ind", "eng") if x in langs) or "eng"
@@ -234,7 +257,6 @@ def summarize(rows, text):
 
 
 # ---------- Laporan ----------
-# Status dibedakan lewat simbol + teks + warna, tidak hanya warna
 LABELS = {"MISSORT": ("✕", "Salah rute, pisahkan"), "PERLU_CEK_MANUAL": ("!", "Cek manual"),
           "VALID": ("✓", "Lanjut proses")}
 
@@ -280,7 +302,7 @@ def write_csv(results, path):
     keys = ["desa", "kecamatan", "kabupaten_kota", "provinsi", "timezone"]
     def safe(v):
         s = "; ".join(v) if isinstance(v, list) else str(v or "")
-        return "'" + s if s.startswith(("=", "+", "-", "@")) else s  # cegah formula Excel
+        return "'" + s if s.startswith(("=", "+", "-", "@")) else s
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["file", "status", "kode_pos", *keys, "alasan", "raw_ocr_text"])
@@ -333,7 +355,7 @@ def main():
             if img is None:
                 raise ValueError("gambar rusak atau bukan gambar")
             res = validator.validate(ocr.read(*preprocess(img)))
-        except Exception as e:  # satu file gagal tidak menghentikan batch
+        except Exception as e:
             res = {"status": "PERLU_CEK_MANUAL", "kode_pos_terbaca": [], "wilayah_ditemukan": None,
                    "raw_ocr_text": "", "alasan": f"Gagal diproses: {e}"}
         res["file"] = p.name if p else "kamera"
