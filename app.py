@@ -1,14 +1,20 @@
 """Antarmuka Streamlit untuk verifikasi paket. Jalankan: streamlit run app.py"""
 import csv, io, tempfile, threading
+from html import escape
 from pathlib import Path
 import cv2
 import numpy as np
 import streamlit as st
-from ocr_validator import LABELS, OCR, Validator, preprocess, write_csv
+from ocr_validator import OCR, Validator, preprocess, write_csv
 
 DB = Path(__file__).with_name("wilayah_indonesia.db")
-ORDER = list(LABELS)  # salah rute tampil paling atas
-BOX = {"MISSORT": st.error, "PERLU_CEK_MANUAL": st.warning, "VALID": st.success}
+# Urutan = urutan tampil. Tiap status punya kata, ikon, dan warna; kontras teks >= 4,5:1
+STATUS = {  # status: (perintah, ikon, latar, teks)
+    "MISSORT": ("Pisahkan", "✕", "#b3261e", "#ffffff"),
+    "PERLU_CEK_MANUAL": ("Cek manual", "!", "#ffd60a", "#000000"),
+    "VALID": ("Lanjutkan", "✓", "#176b32", "#ffffff"),
+}
+ORDER = list(STATUS)
 
 st.set_page_config(page_title="Verifikasi paket", page_icon="📦")
 
@@ -34,22 +40,27 @@ def check(data: bytes):
             return validator.validate(text)
     except Exception as e:
         return {"status": "PERLU_CEK_MANUAL", "kode_pos_terbaca": [], "wilayah_ditemukan": None,
-                "raw_ocr_text": "", "alasan": f"Gagal diproses: {e}. Coba foto ulang."}
+                "raw_ocr_text": "", "alasan": f"Foto tidak bisa diproses. Ambil ulang dengan seluruh label terlihat dan cukup terang. ({e})"}
 
 
 def show(r):
-    symbol, label = LABELS[r["status"]]
+    word, icon, bg, fg = STATUS[r["status"]]
     place = r["wilayah_ditemukan"] or {}
-    parts = []
-    for key in ("kecamatan", "kabupaten_kota", "provinsi"):
-        v = place.get(key)
-        if v:
-            parts.append(", ".join(v) if isinstance(v, list) else v)
+    text = lambda v: ", ".join(v) if isinstance(v, list) else (v or "")
+    province = text(place.get("provinsi")) or "Tujuan belum diketahui"
+    detail = [text(place.get("kabupaten_kota")),
+              "Kode pos " + (", ".join(r["kode_pos_terbaca"]) or "tidak terbaca")]
     with st.container(border=True):
-        BOX[r["status"]](f"**{symbol}  {label}**")
-        st.subheader(" / ".join(parts) or "Wilayah belum diketahui", anchor=False)
-        st.write(f"Kode pos: {', '.join(r['kode_pos_terbaca']) or 'tidak terbaca'}")
+        # Satu blok besar: perintah dan tujuan terbaca sekilas dari jarak kerja
+        st.html(
+            f'<div style="background:{bg};color:{fg};border-radius:12px;padding:1rem 1.25rem;'
+            f'overflow-wrap:anywhere"><div style="font-size:2rem;font-weight:700;line-height:1.2">'
+            f'<span aria-hidden="true">{icon}</span> {word}</div>'
+            f'<div style="font-size:1.375rem;font-weight:600">{escape(province)}</div></div>')
+        st.markdown("**" + " · ".join(d for d in detail if d) + "**")
         st.write(r["alasan"])
+        if r.get("tanda"):
+            st.write(f":material/flag: Tandai: **{r['tanda'].lower()}**")
         st.caption(r["file"])
         with st.expander("Lihat teks terbaca"):
             st.text(r["raw_ocr_text"] or "(kosong)")
@@ -62,21 +73,27 @@ def to_csv(results):
         return path.read_bytes()
 
 
-st.title("Verifikasi paket", anchor=False)
-upload, camera = st.tabs(["Unggah foto", "Kamera"])
-with upload:
-    files = st.file_uploader("Foto resi", type=["jpg", "jpeg", "png", "webp", "bmp"],
-                             accept_multiple_files=True)
-with camera:
-    # kamera baru diaktifkan bila diminta
-    shot = st.camera_input("Foto label penerima") if st.toggle("Nyalakan kamera") else None
+def reset():
+    st.session_state.batch = st.session_state.get("batch", 0) + 1
 
-inputs = [(f.name, f.getvalue()) for f in files or []]
-if shot:
-    inputs.append(("kamera.jpg", shot.getvalue()))
+
+st.html('<style>[data-testid^="stBaseButton"]{min-height:44px}</style>')
+st.title("Verifikasi paket", anchor=False)
+batch = st.session_state.get("batch", 0)
+source = st.segmented_control("Sumber foto", ["Unggah", "Kamera"], default="Unggah")
+
+inputs = []
+if source == "Kamera":  # kamera hanya aktif saat dipilih
+    shot = st.camera_input("Foto label penerima", key=f"cam{batch}")
+    if shot:
+        inputs.append(("kamera.jpg", shot.getvalue()))
+else:
+    files = st.file_uploader("Foto resi", type=["jpg", "jpeg", "png", "webp", "bmp"],
+                             accept_multiple_files=True, key=f"file{batch}")
+    inputs = [(f.name, f.getvalue()) for f in files or []]
 
 if not inputs:
-    st.info("Unggah foto resi atau ambil foto untuk mulai memeriksa.")
+    st.caption("Ambil atau unggah foto resi. Pastikan alamat penerima terlihat penuh.")
     st.stop()
 
 results, bar = [], st.progress(0.0, "Membaca resi...")
@@ -85,8 +102,12 @@ for i, (name, data) in enumerate(inputs, 1):
     bar.progress(i / len(inputs), f"{i} dari {len(inputs)} resi dibaca")
 bar.empty()
 
-for col, status in zip(st.columns(3), ORDER):
-    col.metric(LABELS[status][1], sum(r["status"] == status for r in results))
-st.download_button("Unduh laporan CSV", to_csv(results), "laporan.csv", "text/csv")
+if len(results) > 1:  # ringkasan hanya berguna untuk banyak resi
+    st.subheader(" · ".join(
+        f"{sum(r['status'] == s for r in results)} {STATUS[s][0].lower()}" for s in ORDER), anchor=False)
 for r in sorted(results, key=lambda r: ORDER.index(r["status"])):
     show(r)
+
+st.button("Periksa resi berikutnya", type="primary", on_click=reset, use_container_width=True)
+st.download_button("Unduh laporan CSV", to_csv(results), "laporan.csv", "text/csv",
+                   use_container_width=True)
