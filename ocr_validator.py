@@ -169,6 +169,21 @@ def find_names(text, index, cutoff):
     return ids
 
 
+def wrapped_names(text, index):
+    """Temukan nama yang terpotong baris atau spasi, mis. "Jawa Bara" + "t"."""
+    t = re.sub(r"\b(?:jl|ji|j1|jln|jin|jalan|gg|gang)\b\.?(?: +[a-z]+){1,2}", " ", text.lower())
+    ids = set()
+    for name in sorted(index, key=len, reverse=True):  # "bandung barat" sebelum "bandung"
+        letters = name.replace(" ", "")
+        if len(letters) < 6:  # nama pendek terlalu mudah cocok secara kebetulan
+            continue
+        pattern = r"\b" + r"\s*".join(letters) + r"\b"
+        if re.search(pattern, t):
+            ids |= index[name]
+            t = re.sub(pattern, " | ", t)
+    return ids
+
+
 # ---------- Validasi ----------
 QUERY = """SELECT v.nm desa, v.latitude, v.longitude, v.timezone, d.id did, d.nm kecamatan,
  r.id rid, r.nm kabkota, r.type, p.id pid, p.nm provinsi FROM villages v
@@ -196,12 +211,13 @@ class Validator:
     def validate(self, raw):
         block, separated = recipient_block(raw)
         zips = zip_candidates(block)
-        provs = find_names(block, self.idx["provinces"], 0.85)
-        regs = find_names(block, self.idx["regencies"], 0.86)
+        provs = find_names(block, self.idx["provinces"], 0.85) | wrapped_names(block, self.idx["provinces"])
+        regs = find_names(block, self.idx["regencies"], 0.86) | wrapped_names(block, self.idx["regencies"])
 
-        def out(status, reason, found):
+        def out(status, reason, found, flag=""):
             return {
                 "status": status,
+                "tanda": flag,
                 "kode_pos_terbaca": zips,
                 "wilayah_ditemukan": found,
                 "raw_ocr_text": raw,
@@ -216,58 +232,66 @@ class Validator:
                 None,
             )
 
-        # 1. Prioritas Utama: Berdasarkan nama provinsi yang terbaca
-        target_pids = set(provs)
-        source_note = "Berdasarkan nama provinsi."
+        # Data dari teks
+        text_pids = set(provs)
+        marks = lambda ids: ",".join("?" * len(ids))
+        query = lambda sql, ids: self.con.execute(sql.format(marks(ids)), list(ids)).fetchall() if ids else []
+        reg_rows = query("SELECT id, prov_id, type, nm FROM regencies WHERE id IN ({})", regs)
+        if text_pids:  # nama kembar: ambil kab/kota yang berada di provinsi terbaca
+            reg_rows = [r for r in reg_rows if r[1] in text_pids] or reg_rows
+        reg_pids = {r[1] for r in reg_rows}
 
-        # 2. Fallback: Jika nama provinsi tidak tertulis, simpulkan dari nama kab/kota
-        if not target_pids and regs:
-            marks = ",".join("?" * len(regs))
-            reg_rows = self.con.execute(
-                f"SELECT DISTINCT prov_id FROM regencies WHERE id IN ({marks})",
-                list(regs),
-            ).fetchall()
-            target_pids = {r[0] for r in reg_rows}
-            source_note = "Provinsi tidak tertulis; disimpulkan dari nama kab/kota."
+        # Data dari kode pos
+        zip_rows = query("SELECT DISTINCT r.id, r.prov_id FROM villages v "
+                         "JOIN districts d ON d.id=v.district_id "
+                         "JOIN regencies r ON r.id=d.regency_id WHERE v.zip IN ({})", zips)
+        zip_rids = {r[0] for r in zip_rows}
+        zip_pids = {r[1] for r in zip_rows}
 
-        # Jika provinsi maupun kab/kota sama sekali tidak terbaca
-        if not target_pids:
-            return out(
-                "PERLU_CEK_MANUAL",
-                "Nama provinsi maupun kabupaten/kota tidak terbaca di teks resi.",
-                None,
-            )
+        pids = text_pids or zip_pids or reg_pids
+        names = [r[0] for r in query("SELECT nm FROM provinces WHERE id IN ({})", pids)]
+        single = lambda v: v[0] if len(v) == 1 else (v or None)
+        found = {"desa": None, "kecamatan": None,
+                 "kabupaten_kota": single(sorted(f"{r[2]} {r[3]}" for r in reg_rows)),
+                 "provinsi": single(names), "timezone": None, "latitude": None, "longitude": None}
 
-        # Ambil nama provinsi dari database untuk ditampilkan
-        marks = ",".join("?" * len(target_pids))
-        prov_rows = self.con.execute(
-            f"SELECT id, nm FROM provinces WHERE id IN ({marks})",
-            list(target_pids),
-        ).fetchall()
-        prov_names = [r[1] for r in prov_rows]
+        def manual(reason):
+            return out("PERLU_CEK_MANUAL", reason, found if pids else None)
 
-        found_info = {
-            "desa": None,
-            "kecamatan": None,
-            "kabupaten_kota": None,
-            "provinsi": prov_names[0] if len(prov_names) == 1 else prov_names,
-            "timezone": None,
-            "latitude": None,
-            "longitude": None,
-        }
+        def decide(pid_set, reason, flag=""):
+            name = single([r[0] for r in query("SELECT nm FROM provinces WHERE id IN ({})", pid_set)])
+            status = "VALID" if pid_set <= WHITELIST_PROV else "MISSORT"
+            area = "termasuk" if status == "VALID" else "di luar"
+            return out(status, f"Tujuan {name}, {area} wilayah layanan. {reason}", found, flag)
 
-        # Jika terdeteksi lebih dari 1 provinsi yang bertentangan
-        if len(target_pids) > 1:
-            return out(
-                "PERLU_CEK_MANUAL",
-                f"Terbaca lebih dari satu provinsi ({', '.join(prov_names)}). {source_note}",
-                found_info,
-            )
+        if len(text_pids) > 1:
+            return manual("Terbaca lebih dari satu provinsi.")
 
-        name = prov_names[0]
-        if target_pids <= WHITELIST_PROV:
-            return out("VALID", f"Tujuan {name}, termasuk wilayah layanan. {source_note}", found_info)
-        return out("MISSORT", f"Tujuan {name}, di luar wilayah layanan. {source_note}", found_info)
+        if zip_rows:
+            if len(zip_pids) > 1:
+                return manual("Kode pos mengarah ke lebih dari satu provinsi.")
+            if (text_pids and not text_pids & zip_pids) or (regs and not regs & zip_rids):
+                return manual("Kode pos dan teks wilayah bertentangan.")
+            if text_pids or regs:
+                return decide(zip_pids, "Kode pos dan teks wilayah cocok.")
+            found["provinsi"] = single([r[0] for r in query("SELECT nm FROM provinces WHERE id IN ({})", zip_pids)])
+            return decide(zip_pids, "Hanya berdasarkan kode pos.", "AUDIT SAMPEL")
+
+        if zips:
+            return manual("Kode pos terbaca tetapi tidak ada di database.")
+
+        # Tanpa kode pos: nama provinsi tidak boleh sekaligus dihitung sebagai kab/kota
+        rest = block.lower()
+        for name, ids in sorted(self.idx["provinces"].items(), key=lambda x: -len(x[0])):
+            if ids & text_pids:
+                pattern = r"\b" + r"\s*".join(name.replace(" ", "")) + r"\b"
+                hits = list(re.finditer(pattern, rest))
+                if hits:
+                    rest = rest[:hits[-1].start()] + " | " + rest[hits[-1].end():]
+        own_regs = find_names(rest, self.idx["regencies"], 0.86) | wrapped_names(rest, self.idx["regencies"])
+        if text_pids and any(r[0] in own_regs and r[1] in text_pids for r in reg_rows):
+            return decide(text_pids, "Berdasarkan kabupaten/kota dan provinsi.", "TANPA KODE POS")
+        return manual("Tanpa kode pos, kabupaten/kota dan provinsi harus sama-sama jelas dan sesuai.")
 
 
 # ---------- Laporan ----------
@@ -301,7 +325,7 @@ def write_html(results, path):
         cards.append(
             f'<article><h2 style="color:var(--{r["status"]})"><span aria-hidden="true">{symbol}</span> {label}</h2>'
             f'<p><strong>{place or "Wilayah belum diketahui"}</strong><br>Kode pos: {esc(r["kode_pos_terbaca"])}</p>'
-            f'<p>{esc(r["alasan"])}</p><p class="file">{esc(r["file"])}</p>'
+            f'<p>{esc(r.get("tanda") or "")} {esc(r["alasan"])}</p><p class="file">{esc(r["file"])}</p>'
             f'<details><summary>Lihat teks terbaca</summary><pre>{esc(r["raw_ocr_text"])}</pre></details></article>')
     summary = ", ".join(f"{sum(r['status'] == s for r in results)} {LABELS[s][1].lower()}" for s in order)
     Path(path).write_text(
@@ -319,10 +343,10 @@ def write_csv(results, path):
         return "'" + s if s.startswith(("=", "+", "-", "@")) else s
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["file", "status", "kode_pos", *keys, "alasan", "raw_ocr_text"])
+        w.writerow(["file", "status", "tanda", "kode_pos", *keys, "alasan", "raw_ocr_text"])
         for r in results:
             place = r["wilayah_ditemukan"] or {}
-            w.writerow(map(safe, [r["file"], r["status"], r["kode_pos_terbaca"],
+            w.writerow(map(safe, [r["file"], r["status"], r.get("tanda", ""), r["kode_pos_terbaca"],
                                   *(place.get(k) for k in keys), r["alasan"], r["raw_ocr_text"]]))
 
 
